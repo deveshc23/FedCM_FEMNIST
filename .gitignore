@@ -1,0 +1,13 @@
+__pycache__/
+.conda/
+.vscode/
+Algorithm_Comparison/
+hf_dataset_cache/
+hf_dataset_cache.zip
+paper_text.txt
+results/
+results_plots/
+*.pyc
+*.pyo
+*.pyd
+*.log
