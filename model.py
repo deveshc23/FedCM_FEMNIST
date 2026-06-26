@@ -1,13 +1,9 @@
 """
 model.py — Canonical LeNet-5 (LeCun et al., 1998) used in FedCM paper §5.1.
 
-Personalized layer = fc3 (final FC), per §4.1 ("we utilize the classification
-layer as the personalized layer to construct our gradient-path similarity
-metric").
-
-No LayerNorm, no BatchNorm, no bottleneck. These additions in the previous
-implementation broke Eq. (7), which weights cluster master directions by the
-L2 norm of per-client updates — LayerNorm normalizes that magnitude away.
+The classification layer (fc3) is tracked during warmup to compute gradient-path
+similarity for initial clustering, and during training to detect data drift, as 
+described in the FedCM framework.
 """
 
 import logging
@@ -17,8 +13,7 @@ import torch.nn.functional as F
 
 log = logging.getLogger(__name__)
 
-# Personalized layer keys — used by server.py to (a) skip during global
-# aggregation, (b) persist per-client, (c) track for Eq. (2) gradient paths.
+# Keys for the layer used to track gradient paths for similarity and drift detection
 CLASSIFIER_KEYS = {"fc3.weight", "fc3.bias"}
 
 

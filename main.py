@@ -1,21 +1,17 @@
 """
-main.py — FedCM driver.
+main.py — FedCM / FedAvg driver.
 
-Canonical configuration matches IJCAI-25 §5.1:
+Paper configuration (IJCAI-25 §5.1):
     100 clients, 10 sampled per round, 200 rounds, 10 local epochs,
     LeNet-5, pathological label skew at ϱ=20%.
 
-Per-client local test accuracy is the evaluation metric (Table 1 caption).
-
-Changes vs prior version:
-    - P2.1: default rounds corrected to 200 (paper §5.1; was incorrectly 300).
-    - P2.2: added --similarity_threshold, --louvain_resolution, --cluster_ema
-      args and wired them through to FedCMServer.
+Algorithm flow:
+    FedAvg  → standard single-model FedAvg for ROUNDS rounds.
+    FedCM   → Phase 0 Init → Phase 1 Warmup → Phase 2 PGPS →
+               Phase 3 Clustering → Phase 4+5 FL Training + Migration.
 """
 
-# ---------------------------------------------------------------------
-# Thread-count env vars MUST be set before importing numpy/torch/numexpr
-# ---------------------------------------------------------------------
+# Thread-count env vars MUST be set before importing numpy/torch.
 import os
 
 os.environ.setdefault("NUMEXPR_MAX_THREADS", "1")
@@ -23,11 +19,12 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
+import argparse
+import concurrent.futures
 import json
 import logging
 import random
 import time
-import concurrent.futures
 
 import torch
 
@@ -37,91 +34,56 @@ logging.basicConfig(
 )
 log = logging.getLogger("MAIN")
 
-import argparse
 from preprocess import load_and_split
 from model import get_model
 from server import FedCMServer
 from client import FedCMClient
 
 
+# =====================================================================
+# Argument parsing
+# =====================================================================
+
 def parse_args():
-    parser = argparse.ArgumentParser(description="FedCM vs FedAvg Runner")
+    p = argparse.ArgumentParser(description="FedCM / FedAvg Runner")
 
-    # --- Dataset / experiment ---
-    parser.add_argument("--dataset", type=str, default="femnist")
-    parser.add_argument("--algorithm", type=str, default="fedcm",
-                        choices=["fedcm", "fedavg"])
-    parser.add_argument("--varrho", type=float, default=0.20)
-    parser.add_argument("--partition", type=str, default="pathological")
+    # Dataset / experiment
+    p.add_argument("--dataset",   type=str,   default="femnist")
+    p.add_argument("--algorithm", type=str,   default="fedcm",
+                   choices=["fedcm", "fedavg"])
+    p.add_argument("--varrho",    type=float, default=0.20,
+                   help="Label ratio per client (pathological partition)")
+    p.add_argument("--partition", type=str,   default="pathological",
+                   choices=["pathological", "natural"])
 
-    # --- FL setup ---
-    parser.add_argument("--num_clients", type=int, default=100)
-    parser.add_argument("--clients_per_round", type=int, default=10)
-    parser.add_argument("--rounds", type=int, default=200,      # P2.1: paper §5.1 = 200
-                        help="Number of main FL rounds (paper §5.1 = 200).")
-    parser.add_argument("--local_epochs", type=int, default=10)
-    parser.add_argument("--warmup_rounds", type=int, default=5)
-    parser.add_argument("--batch_size", type=int, default=64)
-    parser.add_argument("--lr", type=float, default=0.001)
-    parser.add_argument("--momentum", type=float, default=0.9)
+    # FL setup
+    p.add_argument("--num_clients",       type=int,   default=100)
+    p.add_argument("--clients_per_round", type=int,   default=10)
+    p.add_argument("--rounds",            type=int,   default=200)
+    p.add_argument("--local_epochs",      type=int,   default=10)
+    p.add_argument("--warmup_rounds",     type=int,   default=1,
+                   help="Warmup rounds T (FedCM only). "
+                        "Paper uses T=1 (one FL-round of local training).")
+    p.add_argument("--batch_size",  type=int,   default=64)
+    p.add_argument("--lr",          type=float, default=0.01)
+    p.add_argument("--momentum",    type=float, default=0.9)
 
-    # --- Original FedCM migration ---
-    parser.add_argument("--migration_tau", type=float, default=0.5,
-                        help="\u03c4: client is outlier if cosine(\u03b8_i, \u03b8\u0304_c) < \u03c4. Paper uses predefined \u03c4; 0.5 is tighter.")
-    parser.add_argument("--migrate_after", type=int, default=0)
+    # Migration
+    p.add_argument("--migration_tau", type=float, default=0.5,
+                   help="τ: cosine similarity threshold for drift detection (Eq. 8).")
 
-    # --- Graph / clustering params (P2.2) ---
-    parser.add_argument("--similarity_threshold", type=float, default=0.5,
-                        help="Minimum S(i,j) to create a graph edge (paper \u00a74.2). "
-                             "0.5 keeps only genuinely similar client pairs as neighbours.")
-    parser.add_argument("--louvain_resolution", type=float, default=1.0,
-                        help="Louvain community detection resolution γ (default 1.0). "
-                             "Higher → more, smaller clusters; lower → fewer, larger clusters.")
-
-    # --- EMA for cluster direction θ̄_c (P4.3) ---
-    parser.add_argument("--cluster_ema", type=float, default=0.0,
-                        help="EMA factor for cluster master direction θ̄_c smoothing. "
-                             "0.0 = no EMA (paper default). E.g. 0.3 = 30%% old direction.")
-
-    # --- Misc ---
-    parser.add_argument("--eval_every", type=int, default=5)
-    parser.add_argument("--out_dir", type=str, default=".")
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--num_cores", type=int, default=4)
-    return parser.parse_args()
-
-
-args = parse_args()
-
-DATASET = args.dataset
-ALGORITHM = args.algorithm
-VARRHO = args.varrho
-PARTITION = args.partition
-NUM_CLIENTS = args.num_clients
-CLIENTS_PER_ROUND = args.clients_per_round
-ROUNDS = args.rounds
-LOCAL_EPOCHS = args.local_epochs
-WARMUP_ROUNDS = args.warmup_rounds if ALGORITHM == "fedcm" else 0
-WARMUP_COHORT_SIZE = None
-BATCH_SIZE = args.batch_size
-LR = args.lr
-MOMENTUM = args.momentum
-MIGRATION_TAU = args.migration_tau
-MIGRATE_AFTER = args.migrate_after
-SIMILARITY_THRESHOLD = args.similarity_threshold
-LOUVAIN_RESOLUTION = args.louvain_resolution
-CLUSTER_EMA = args.cluster_ema
-EVAL_EVERY = args.eval_every
-SEED = args.seed
-NUM_CORES = args.num_cores
-torch.set_num_threads(1)
-
-os.makedirs(args.out_dir, exist_ok=True)
-CHECKPOINT_PATH = os.path.join(args.out_dir, "checkpoint.pt")
-RESULTS_PATH = os.path.join(args.out_dir, "results.json")
+    # Misc
+    p.add_argument("--eval_every", type=int, default=5)
+    p.add_argument("--out_dir",    type=str, default=".")
+    p.add_argument("--seed",       type=int, default=42)
+    p.add_argument("--num_cores",  type=int, default=4)
+    return p.parse_args()
 
 
 # =====================================================================
+# Helpers
+# =====================================================================
+
 def _set_seed(seed: int):
     random.seed(seed)
     torch.manual_seed(seed)
@@ -129,106 +91,148 @@ def _set_seed(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
-def main():
-    _set_seed(SEED)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    log.info(f"Device: {device} | NUM_CORES={NUM_CORES}")
-    log.info(
-        f"Config: dataset={DATASET} algo={ALGORITHM} rounds={ROUNDS} "
-        f"warmup={WARMUP_ROUNDS} tau={MIGRATION_TAU} migrate_after={MIGRATE_AFTER} "
-        f"sim_thresh={SIMILARITY_THRESHOLD} louvain_res={LOUVAIN_RESOLUTION} "
-        f"cluster_ema={CLUSTER_EMA}"
-    )
+# =====================================================================
+# FedAvg baseline (single global model)
+# =====================================================================
 
-    # ----- Dataset -----
-    log.info(f"Loading dataset: {DATASET} (partition={PARTITION}, ϱ={VARRHO}) ...")
-    client_train_loaders, client_test_loaders, _global_test, meta = load_and_split(
-        dataset_name=DATASET,
-        num_clients=NUM_CLIENTS,
-        batch_size=BATCH_SIZE,
-        varrho=VARRHO,
-        partition=PARTITION,
-        seed=SEED,
+def run_fedavg(
+    args, clients, client_test_loaders, meta, device, out_dir
+):
+    """Standard FedAvg with a single global model."""
+    base_model = get_model(
+        num_classes=meta["num_classes"], input_shape=meta["input_shape"]
     )
-    actual_clients = len(client_train_loaders)
+    # Use server only for its evaluate() helper; put everyone in cluster 0.
+    server = FedCMServer(
+        base_model=base_model,
+        device=device,
+        num_clients=len(clients),
+        migration_tau=args.migration_tau,
+    )
+    # Single cluster containing all clients.
+    import copy
+    server.cluster_models = {0: copy.deepcopy(base_model)}
+    for cid in range(len(clients)):
+        server.client_clusters[cid] = 0
+
+    actual_clients = len(clients)
+    results = []
+
+    def _task(cid):
+        weights = server.get_client_weights(cid)
+        sd, n, _ = clients[cid].train(weights)
+        return cid, sd, n
+
+    log.info("=== FedAvg Training ===")
+    t_total = time.perf_counter()
+    for rnd in range(1, args.rounds + 1):
+        selected = random.sample(range(actual_clients), min(args.clients_per_round, actual_clients))
+
+        updates = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.num_cores) as ex:
+            futs = {ex.submit(_task, cid): cid for cid in selected}
+            for fut in concurrent.futures.as_completed(futs):
+                cid, sd, n = fut.result()
+                if n > 0:
+                    updates.append((cid, sd, n, None))
+
+        # Global FedAvg aggregation.
+        total = sum(n for _, _, n, _ in updates)
+        orig = server.cluster_models[0].state_dict()
+        new_sd = {k: torch.zeros_like(v, dtype=torch.float32) for k, v in orig.items()}
+        for _, sd, n, _ in updates:
+            w = n / total
+            for k in new_sd:
+                new_sd[k] += sd[k].float().to(device) * w
+        for k in new_sd:
+            new_sd[k] = new_sd[k].to(orig[k].dtype)
+        server.cluster_models[0].load_state_dict(new_sd)
+        server.round += 1
+
+        if rnd % args.eval_every == 0 or rnd == args.rounds:
+            metrics = server.evaluate(client_test_loaders)
+            log.info(
+                f"Rnd {rnd:4d}/{args.rounds} | "
+                f"Acc: {metrics['accuracy']*100:5.2f}% | "
+                f"Loss: {metrics['loss']:.4f}"
+            )
+            results.append({
+                "round": rnd,
+                "accuracy": metrics["accuracy"],
+                "loss": metrics["loss"],
+                "n_clients": metrics["n_clients"],
+            })
+            server.save_checkpoint(os.path.join(out_dir, "checkpoint.pt"))
+        else:
+            log.info(f"Rnd {rnd:4d}/{args.rounds}")
+
+    log.info(f"FedAvg done in {time.perf_counter() - t_total:.1f}s")
+    return results
+
+
+# =====================================================================
+# FedCM  (Phases 1-5)
+# =====================================================================
+
+def run_fedcm(
+    args, clients, client_test_loaders, meta, device, out_dir
+):
+    """Full FedCM: warmup → PGPS → clustering → FL training + migration."""
+    base_model = get_model(
+        num_classes=meta["num_classes"], input_shape=meta["input_shape"]
+    )
+    actual_clients = len(clients)
     oracle_clusters = meta["oracle_clusters"]
 
-    # ----- Model + server + clients -----
-    base_model = get_model(num_classes=meta["num_classes"], input_shape=meta["input_shape"])
     server = FedCMServer(
         base_model=base_model,
         device=device,
         num_clients=actual_clients,
-        migration_tau=MIGRATION_TAU,
-        is_fedavg=(ALGORITHM == "fedavg"),
-        similarity_threshold=SIMILARITY_THRESHOLD,   # P2.2
-        louvain_resolution=LOUVAIN_RESOLUTION,        # P2.2
-        cluster_ema=CLUSTER_EMA,                      # P4.3
+        migration_tau=args.migration_tau,
     )
-    clients = [
-        FedCMClient(
-            client_id=i,
-            dataloader=client_train_loaders[i],
-            device=device,
-            lr=LR,
-            momentum=MOMENTUM,
-            local_epochs=LOCAL_EPOCHS,
-        )
-        for i in range(actual_clients)
-    ]
-    log.info(f"Initialized {actual_clients} clients.")
 
-    # =================================================================
-    # PHASE 1 — WARMUP  (Eq. 2-3: record per-epoch fc3 deltas)
-    # =================================================================
+    # -----------------------------------------------------------
+    # Phase 1 — Warmup (all N clients, WARMUP_ROUNDS rounds)
+    # -----------------------------------------------------------
     log.info("=== Phase 1: Warmup ===")
     t0 = time.perf_counter()
-
-    warmup_cohort = (
-        list(range(actual_clients))
-        if WARMUP_COHORT_SIZE is None or WARMUP_COHORT_SIZE >= actual_clients
-        else random.sample(range(actual_clients), WARMUP_COHORT_SIZE)
-    )
-    log.info(f"Warmup cohort size: {len(warmup_cohort)} / {actual_clients}")
 
     def _warmup_task(cid):
         weights = server.get_client_weights(cid)
         sd, n, path = clients[cid].train_with_path(weights)
         return cid, sd, n, path
 
-    for rnd in range(1, WARMUP_ROUNDS + 1):
-        updates = []
-        last_states = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=NUM_CORES) as ex:
-            futs = {ex.submit(_warmup_task, cid): cid for cid in warmup_cohort}
+    for wr in range(1, args.warmup_rounds + 1):
+        wu_updates = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.num_cores) as ex:
+            futs = {ex.submit(_warmup_task, cid): cid for cid in range(actual_clients)}
             for fut in concurrent.futures.as_completed(futs):
                 cid, sd, n, path = fut.result()
                 if n > 0:
-                    updates.append((sd, n))
-                    last_states[cid] = sd
+                    wu_updates.append((sd, n))
                     server.store_warmup_path(cid, path)
 
-        server.warmup_aggregate(updates)
-        server.persist_personal_weights(last_states)
-        log.info(f"Warmup {rnd:2d}/{WARMUP_ROUNDS} | {len(updates)} clients")
+        server.warmup_aggregate(wu_updates)
+        log.info(f"  Warmup {wr}/{args.warmup_rounds} | {len(wu_updates)} clients")
 
-    log.info(f"Phase 1 done in {time.perf_counter() - t0:.1f}s.")
+    log.info(f"Phase 1 done in {time.perf_counter() - t0:.1f}s")
 
-    # =================================================================
-    # PHASE 2 — CLUSTER DISCOVERY  (Eq. 4 + Algorithm 1)
-    # =================================================================
-    log.info("=== Phase 2: Cluster Discovery ===")
+    # -----------------------------------------------------------
+    # Phase 2+3 — PGPS + Cluster Discovery
+    # -----------------------------------------------------------
+    log.info("=== Phase 2+3: PGPS & Cluster Discovery ===")
     t0 = time.perf_counter()
-    S_matrix, valid_clients = server.discover_clusters(warmup_cohort)
-    log.info(f"Phase 2 done in {time.perf_counter() - t0:.1f}s.")
+    server.discover_clusters(list(range(actual_clients)))
+    log.info(f"Phase 2+3 done in {time.perf_counter() - t0:.1f}s")
 
-    quality = server.clustering_quality(oracle_clusters)
-    log.info(f"Clustering quality vs oracle: ARI={quality['ari']} | NMI={quality['nmi']}")
+    if oracle_clusters:
+        q = server.clustering_quality(oracle_clusters)
+        log.info(f"Cluster quality vs oracle: ARI={q['ari']}  NMI={q['nmi']}")
 
-    # =================================================================
-    # PHASE 3 — MAIN FEDERATED TRAINING  (Eqs. 6-9)
-    # =================================================================
-    log.info("=== Phase 3: Main Federated Training ===")
+    # -----------------------------------------------------------
+    # Phase 4+5 — Main FL Training + Migration
+    # -----------------------------------------------------------
+    log.info("=== Phase 4+5: Federated Training + Migration ===")
     t0 = time.perf_counter()
     results = []
 
@@ -237,21 +241,17 @@ def main():
         sd, n, delta_w = clients[cid].train(weights)
         return cid, sd, n, delta_w
 
-    for rnd in range(1, ROUNDS + 1):
-        if CLIENTS_PER_ROUND is not None and CLIENTS_PER_ROUND < actual_clients:
-            selected = random.sample(range(actual_clients), CLIENTS_PER_ROUND)
-        else:
-            selected = list(range(actual_clients))
+    for rnd in range(1, args.rounds + 1):
+        selected = random.sample(range(actual_clients), min(args.clients_per_round, actual_clients))
 
-        # Assign any unassigned client (rare with N=100 warmup cohort).
+        # Assign any client that missed warmup to a cluster.
         for cid in selected:
             if server.client_clusters[cid] == -1:
                 server.assign_unassigned_client(cid)
 
-        # --- Parallel local training ---
         train_t0 = time.perf_counter()
         updates = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=NUM_CORES) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.num_cores) as ex:
             futs = {ex.submit(_main_task, cid): cid for cid in selected}
             for fut in concurrent.futures.as_completed(futs):
                 cid, sd, n, delta_w = fut.result()
@@ -259,24 +259,24 @@ def main():
                     updates.append((cid, sd, n, delta_w))
         train_t = time.perf_counter() - train_t0
 
-        # --- Aggregation + migration ---
         agg_t0 = time.perf_counter()
-        migrations = server.aggregate_and_migrate(updates, migrate_after=MIGRATE_AFTER)
-        num_clusters = len(server.cluster_models) if server.cluster_models else 1
+        migrations = server.aggregate_and_migrate(updates)
+        num_clusters = len(server.cluster_models)
         agg_t = time.perf_counter() - agg_t0
 
-        # --- Periodic evaluation ---
-        if rnd % EVAL_EVERY == 0 or rnd == ROUNDS:
+        if rnd % args.eval_every == 0 or rnd == args.rounds:
             eval_t0 = time.perf_counter()
             metrics = server.evaluate(client_test_loaders)
             eval_t = time.perf_counter() - eval_t0
 
-            quality = server.clustering_quality(oracle_clusters)
+            quality = server.clustering_quality(oracle_clusters) if oracle_clusters else {"ari": None, "nmi": None}
             log.info(
-                f"Rnd {rnd:4d}/{ROUNDS} | Clstrs: {num_clusters} | Migr: {migrations:2d} "
-                f"| Acc: {metrics['accuracy']*100:5.2f}% | Loss: {metrics['loss']:.4f} "
-                f"| ARI: {quality['ari']} "
-                f"| t(train/agg/eval): {train_t:.1f}/{agg_t:.1f}/{eval_t:.1f}s"
+                f"Rnd {rnd:4d}/{args.rounds} | "
+                f"Clusters: {num_clusters} | Migr: {migrations:2d} | "
+                f"Acc: {metrics['accuracy']*100:5.2f}% | "
+                f"Loss: {metrics['loss']:.4f} | "
+                f"ARI: {quality['ari']} | "
+                f"t(train/agg/eval): {train_t:.1f}/{agg_t:.1f}/{eval_t:.1f}s"
             )
             results.append({
                 "round": rnd,
@@ -284,7 +284,7 @@ def main():
                 "migrations": migrations,
                 "accuracy": metrics["accuracy"],
                 "loss": metrics["loss"],
-                "n_clients_evaluated": metrics["n_clients"],
+                "n_clients": metrics["n_clients"],
                 "ari": quality["ari"],
                 "nmi": quality["nmi"],
                 "per_cluster_acc": metrics.get("per_cluster_acc", {}),
@@ -292,19 +292,74 @@ def main():
                 "time_agg_s": round(agg_t, 2),
                 "time_eval_s": round(eval_t, 2),
             })
-            server.save_checkpoint(CHECKPOINT_PATH)
+            server.save_checkpoint(os.path.join(out_dir, "checkpoint.pt"))
         else:
             log.info(
-                f"Rnd {rnd:4d}/{ROUNDS} | Clstrs: {num_clusters} | Migr: {migrations:2d} "
-                f"| t(train/agg): {train_t:.1f}/{agg_t:.1f}s"
+                f"Rnd {rnd:4d}/{args.rounds} | "
+                f"Clusters: {num_clusters} | Migr: {migrations:2d} | "
+                f"t(train/agg): {train_t:.1f}/{agg_t:.1f}s"
             )
 
-    log.info(f"Phase 3 done in {time.perf_counter() - t0:.1f}s.")
+    log.info(f"Phase 4+5 done in {time.perf_counter() - t0:.1f}s")
+    return results
 
-    # ----- Persist results -----
-    with open(RESULTS_PATH, "w") as f:
+
+# =====================================================================
+# Entry point
+# =====================================================================
+
+def main():
+    args = parse_args()
+    _set_seed(args.seed)
+    torch.set_num_threads(1)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    log.info(f"Device: {device} | num_cores={args.num_cores}")
+    log.info(
+        f"Config: dataset={args.dataset} | algo={args.algorithm} | "
+        f"rounds={args.rounds} | warmup={args.warmup_rounds} | "
+        f"tau={args.migration_tau}"
+    )
+
+    os.makedirs(args.out_dir, exist_ok=True)
+
+    # --- Load dataset ---
+    log.info(f"Loading dataset: {args.dataset} (partition={args.partition}, ϱ={args.varrho})")
+    client_train_loaders, client_test_loaders, _global_test, meta = load_and_split(
+        dataset_name=args.dataset,
+        num_clients=args.num_clients,
+        batch_size=args.batch_size,
+        varrho=args.varrho,
+        partition=args.partition,
+        seed=args.seed,
+    )
+    actual_clients = len(client_train_loaders)
+    log.info(f"Clients: {actual_clients} | Classes: {meta['num_classes']} | Shape: {meta['input_shape']}")
+
+    # --- Instantiate clients ---
+    clients = [
+        FedCMClient(
+            client_id=i,
+            dataloader=client_train_loaders[i],
+            device=device,
+            lr=args.lr,
+            momentum=args.momentum,
+            local_epochs=args.local_epochs,
+        )
+        for i in range(actual_clients)
+    ]
+
+    # --- Run algorithm ---
+    if args.algorithm == "fedavg":
+        results = run_fedavg(args, clients, client_test_loaders, meta, device, args.out_dir)
+    else:
+        results = run_fedcm(args, clients, client_test_loaders, meta, device, args.out_dir)
+
+    # --- Save results ---
+    results_path = os.path.join(args.out_dir, "results.json")
+    with open(results_path, "w") as f:
         json.dump(results, f, indent=2)
-    log.info(f"Saved results -> {RESULTS_PATH}")
+    log.info(f"Results saved → {results_path}")
 
 
 if __name__ == "__main__":

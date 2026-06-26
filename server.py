@@ -1,16 +1,12 @@
 """
-server.py — FedCM server implementing the paper exactly.
+server.py — FedCM server: paper-exact implementation (IJCAI-25, Wang et al.)
 
-Original paper algorithms (Eqs. 2-9) are preserved exactly.
-
-Changes vs prior version:
-    - P1.1 CRITICAL BUG FIX: Cluster FedAvg now skips personal_keys (fc3).
-      Previously, fc3 was averaged into the cluster model on every round —
-      violating the paper's "fc3 is never aggregated" requirement.
-    - P2.2: similarity_threshold and louvain_resolution are now configurable
-      __init__ params (passed from main.py CLI args).
-    - P4.3: Optional EMA smoothing for θ̄_c (cluster_ema=0.0 = no EMA,
-      matching paper default; non-zero enables running average for ablation).
+Phases implemented here:
+  Phase 1 (warmup)   : warmup_aggregate(), store_warmup_path()
+  Phase 2 (PGPS)     : _build_similarity_matrix()
+  Phase 3 (clustering): discover_clusters()  — Louvain on similarity graph
+  Phase 4 (FL train)  : aggregate_and_migrate()  — per-cluster FedAvg
+  Phase 5 (migration) : inside aggregate_and_migrate()  — Eqs. (6)-(9)
 """
 
 import copy
@@ -23,93 +19,73 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from model import CLASSIFIER_KEYS
-
-# Re-export for downstream imports
-PERSONAL_KEYS = CLASSIFIER_KEYS
-
 log = logging.getLogger(__name__)
 
 
 class FedCMServer:
+    """
+    Paper-faithful FedCM server.
+
+    Parameters
+    ----------
+    base_model        : nn.Module  — shared initial model θ⁰
+    device            : torch.device
+    num_clients       : int        — total N
+    migration_tau     : float      — τ in Eq. (8): cosine threshold below which
+                                     a client is considered an outlier
+    """
+
     def __init__(
         self,
         base_model: nn.Module,
         device: torch.device,
         num_clients: int,
-        migration_tau: float = 0.5,          # τ: outlier if cosine(θ_i, θ̄_c) < 0.5
-        is_fedavg: bool = False,
-        similarity_threshold: float = 0.5,   # min S(i,j) to add graph edge (Eq 4→graph)
-        louvain_resolution: float = 1.0,
-        cluster_ema: float = 0.0,
+        migration_tau: float = 0.5,
     ):
         self.base_model = base_model.to(device)
         self.device = device
         self.num_clients = num_clients
-        self.migration_tau = migration_tau       # τ for Eqs. (8)-(9): outlier if sim < τ
-        self.is_fedavg = is_fedavg
-        self.personal_keys = set() if is_fedavg else PERSONAL_KEYS
-
-        # Graph / community detection params
-        # similarity_threshold=0.5: only add edge if S(i,j)>=0.5 (paper §4.2 graph build)
-        self.similarity_threshold = similarity_threshold   # min S(i,j) to add edge
-        self.louvain_resolution = louvain_resolution       # Louvain γ param
-
-        # EMA factor for θ̄_c smoothing (P4.3); 0.0 = no EMA (paper default)
-        self.cluster_ema = cluster_ema
+        self.migration_tau = migration_tau
 
         self.criterion = nn.CrossEntropyLoss()
         self.round = 0
 
-        # Cluster assignments: -1 means unassigned.
+        # -1 means unassigned (before clustering).
         self.client_clusters: dict[int, int] = {i: -1 for i in range(num_clients)}
-        # Cluster models keyed by cluster id (int).
+
+        # Cluster models keyed by cluster id.
         self.cluster_models: dict[int, nn.Module] = {}
-        # Per-client personalized layer weights (fc3).
-        self.client_personal_w: dict[int, dict | None] = {
-            i: None for i in range(num_clients)
-        }
-        # Per-client gradient paths during warmup. Each entry is a list of
-        # [T_round, |fc3|] tensors; concatenated for Eq. (4) at discovery time.
+
+        # Per-client gradient-path matrices accumulated during warmup.
+        # Each list entry is one warmup-round's [T_epochs, D_fc3] tensor.
         self.client_grad_paths: dict[int, list[torch.Tensor]] = {
             i: [] for i in range(num_clients)
         }
-        # Per-cluster master update direction θ̄_c (Eq. 7), recomputed each round.
-        self.cluster_angles: dict[int, torch.Tensor] = {}
+
+        # Per-cluster dominant update direction θ̄_c^t (Eq. 7), updated each round.
+        self.cluster_directions: dict[int, torch.Tensor] = {}
 
     # ==================================================================
     # CLIENT WEIGHT DISTRIBUTION
     # ==================================================================
+
     def get_client_weights(self, client_id: int) -> dict:
-        """
-        Return a copy of the client's current model: cluster body + personal fc3.
-
-        - Body (non-personalized layers) come from the client's cluster model,
-          or base_model if not yet clustered.
-        - fc3 comes from the client's persisted personal weights, if any.
-        """
+        """Return a deep copy of the client's assigned cluster model (or base model)."""
         c = self.client_clusters[client_id]
-        if c == -1 or c not in self.cluster_models:
-            model = copy.deepcopy(self.base_model)
-        else:
-            model = copy.deepcopy(self.cluster_models[c])
-
-        if self.client_personal_w[client_id] is not None:
-            state = model.state_dict()
-            for k, v in self.client_personal_w[client_id].items():
-                state[k] = v.clone().to(self.device)
-            model.load_state_dict(state)
-
+        model = (
+            copy.deepcopy(self.cluster_models[c])
+            if (c != -1 and c in self.cluster_models)
+            else copy.deepcopy(self.base_model)
+        )
         return {"model": model}
 
     # ==================================================================
-    # WARMUP
+    # PHASE 1 — WARMUP
     # ==================================================================
+
     def warmup_aggregate(self, updates: list):
         """
-        FedAvg-style aggregation of the non-personalized layers of the
-        base model, weighted by client sample count. fc3 (personal) is
-        kept untouched on the base model.
+        Standard FedAvg on the global base model using warmup updates.
 
         updates : list[(state_dict, n_samples)]
         """
@@ -119,50 +95,38 @@ class FedCMServer:
         total = sum(n for _, n in valid)
         orig = self.base_model.state_dict()
         new = {k: torch.zeros_like(v, dtype=torch.float32) for k, v in orig.items()}
-
         for sd, n in valid:
             w = n / total
             for k in new:
-                if k not in self.personal_keys:
-                    new[k] += sd[k].float().to(self.device) * w
-
-        # Personalized layers: keep base init unchanged.
+                new[k] += sd[k].float().to(self.device) * w
         for k in new:
-            if k in self.personal_keys:
-                new[k] = orig[k].clone()
-            else:
-                new[k] = new[k].to(orig[k].dtype)
+            new[k] = new[k].to(orig[k].dtype)
         self.base_model.load_state_dict(new)
 
     def store_warmup_path(self, client_id: int, path_matrix: torch.Tensor):
         """
-        Store the RAW [T, |fc3|] gradient-path matrix from one warmup round
-        (Eq. 3). Across multiple warmup rounds, the rows are stacked at
-        discovery time.
-
-        IMPORTANT: do NOT normalize per-step. Eq. (4) uses raw Δw with a
-        single global denominator.
+        Accumulate the [T_epochs, D_fc3] gradient-path tensor from one warmup round.
+        Multiple warmup rounds are concatenated row-wise at cluster-discovery time.
         """
-        if path_matrix is None:
-            return
-        self.client_grad_paths[client_id].append(path_matrix.cpu().clone())
-
-    def persist_personal_weights(self, warmup_states: dict):
-        """Save each client's final fc3 weights from the latest warmup round."""
-        for cid, sd in warmup_states.items():
-            self.client_personal_w[cid] = {
-                k: v.cpu().clone() for k, v in sd.items() if k in self.personal_keys
-            }
+        if path_matrix is not None:
+            self.client_grad_paths[client_id].append(path_matrix.cpu().clone())
 
     # ==================================================================
-    # CLUSTER DISCOVERY  (paper §4.1 + §4.2)
+    # PHASE 2 — PGPS: Personalized Gradient Path Similarity  (Eq. 4)
     # ==================================================================
-    def _build_similarity_matrix(self, path_tensors: dict[int, torch.Tensor]):
+
+    def _build_similarity_matrix(
+        self, path_tensors: dict[int, torch.Tensor]
+    ) -> tuple:
         """
-        Core Eq. (4) computation.  path_tensors maps cid -> [T, D] tensor.
-        Trims all to minimum T.  Returns (S_numpy, ordered_cids).
+        Compute the N×N cosine similarity matrix over flattened gradient paths.
+
+        path_tensors : {cid: [T, D] tensor}
+        Returns      : (S_numpy [N,N], ordered_cids)
         """
-        valid_cids = [c for c, p in path_tensors.items() if p is not None and p.shape[0] > 0]
+        valid_cids = [
+            c for c, p in path_tensors.items() if p is not None and p.shape[0] > 0
+        ]
         if len(valid_cids) < 2:
             return None, valid_cids
 
@@ -171,43 +135,46 @@ class FedCMServer:
         if T_min == 0:
             return None, valid_cids
 
-        P = torch.stack([p[:T_min] for p in client_P], dim=0)  # [N, T, D]
-        N, T, D = P.shape
+        # [N, T, D]
+        P = torch.stack([p[:T_min] for p in client_P], dim=0)
 
-        # ----- Eq. (4) vectorized -----
-        inner = torch.einsum("itd,jtd->ij", P, P)          # [N, N]
-        sq_norms = (P * P).sum(dim=(1, 2))                  # [N]
+        # Eq. (4): cosine similarity over the full flattened gradient path.
+        # numerator:  Σ_{t,l} Δw_{i,t,l} · Δw_{j,t,l}
+        inner = torch.einsum("itd,jtd->ij", P, P)           # [N, N]
+        sq_norms = (P * P).sum(dim=(1, 2))                   # [N]
         denom = (
-            torch.sqrt(sq_norms).unsqueeze(0) *
-            torch.sqrt(sq_norms).unsqueeze(1)
+            torch.sqrt(sq_norms).unsqueeze(0)
+            * torch.sqrt(sq_norms).unsqueeze(1)
         )
         S = (inner / (denom + 1e-12)).clamp(-1.0, 1.0).cpu()
         return S.numpy(), valid_cids
 
+    # ==================================================================
+    # PHASE 3 — ADAPTIVE GRAPH-BASED CLUSTER DETECTION  (Algorithm 1)
+    # ==================================================================
+
     def discover_clusters(self, active_clients: list):
         """
-        One-shot clustering after warmup (paper §4.1 + §4.2).
+        One-shot clustering after warmup.
 
-        1. Concatenate per-round warmup path matrices into P_i ∈ R^{T×|fc3|}.
-        2. Compute Eq. (4) similarity matrix.
-        3. Louvain community detection at configured resolution (default 1.0).
-
-        Uses self.similarity_threshold to filter edges (default 0.0 = all
-        positive-similarity pairs, matching the paper's implicit choice).
-        Uses self.louvain_resolution for Louvain γ parameter.
+        1. Concatenate per-round path matrices into P_i ∈ R^{T × D}.
+        2. Compute Eq. (4) pairwise similarity → N×N matrix S.
+        3. Build undirected weighted graph G (w_ij = s_ij, including negatives).
+        4. Run Louvain community detection (modularity maximisation — Algorithm 1).
+        5. Initialise per-cluster models from base_model.
         """
-        path_map = {}
+        path_map: dict[int, torch.Tensor] = {}
         for c in active_clients:
             paths = self.client_grad_paths.get(c, [])
             if paths:
-                path_map[c] = torch.cat(paths, dim=0).to(self.device)
+                path_map[c] = torch.cat(paths, dim=0)
 
         valid = list(path_map.keys())
         if len(valid) < 2:
-            log.warning("[Discovery] <2 clients with paths; placing all in one cluster.")
-            self.cluster_models[0] = copy.deepcopy(self.base_model)
-            for c in active_clients:
-                self.client_clusters[c] = 0
+            log.warning(
+                "[Discovery] <2 clients with gradient paths; placing all in one cluster."
+            )
+            self._init_single_cluster(active_clients)
             return None, []
 
         log.info(
@@ -218,43 +185,36 @@ class FedCMServer:
 
         S_np, ordered = self._build_similarity_matrix(path_map)
         if S_np is None:
-            log.warning("[Discovery] Empty paths after trim.")
-            self.cluster_models[0] = copy.deepcopy(self.base_model)
-            for c in active_clients:
-                self.client_clusters[c] = 0
+            log.warning("[Discovery] Empty paths after trimming; single cluster fallback.")
+            self._init_single_cluster(active_clients)
             return None, []
 
-        S = torch.tensor(S_np)
+        # Diagnostic: log similarity distribution.
+        S_t = torch.tensor(S_np)
         triu = torch.triu_indices(len(ordered), len(ordered), offset=1)
-        off_diag = S[triu[0], triu[1]]
+        off_diag = S_t[triu[0], triu[1]]
         log.info(
-            f"[Discovery] S off-diagonal: mean={off_diag.mean().item():.4f} "
-            f"std={off_diag.std().item():.4f} "
-            f"min={off_diag.min().item():.4f} "
-            f"max={off_diag.max().item():.4f} "
-            f"| edge_threshold={self.similarity_threshold}"
+            f"[Discovery] S off-diagonal: "
+            f"mean={off_diag.mean().item():.4f}  "
+            f"std={off_diag.std().item():.4f}  "
+            f"min={off_diag.min().item():.4f}  "
+            f"max={off_diag.max().item():.4f}"
         )
 
-        # Build graph + Louvain
-        # P2.2: use self.similarity_threshold (default 0.0 = same as before)
+        # --- Build graph (paper §4.2): edge weight = s_ij for all i≠j ---
+        # Negative weights discourage co-clustering of dissimilar clients.
         G = nx.Graph()
         G.add_nodes_from(range(len(ordered)))
         for i in range(len(ordered)):
             for j in range(i + 1, len(ordered)):
                 w = float(S_np[i, j])
-                if w > self.similarity_threshold:   # configurable threshold (P2.2)
-                    G.add_edge(i, j, weight=w)
+                G.add_edge(i, j, weight=w)
 
-        # P2.2: use self.louvain_resolution (default 1.0 = library default)
-        communities = nx_comm.louvain_communities(
-            G, weight="weight", seed=42, resolution=self.louvain_resolution
-        )
-        log.info(
-            f"[Discovery] Louvain found {len(communities)} cluster(s) "
-            f"(resolution={self.louvain_resolution})."
-        )
+        # --- Algorithm 1: Louvain modularity maximisation ---
+        communities = nx_comm.louvain_communities(G, weight="weight", seed=42)
+        log.info(f"[Discovery] Louvain → {len(communities)} cluster(s)")
 
-        # Materialize cluster models from base_model.
+        # Initialise one model per cluster (copy of base_model = θ⁰).
         self.cluster_models = {}
         for cluster_id, comm in enumerate(communities):
             self.cluster_models[cluster_id] = copy.deepcopy(self.base_model)
@@ -264,40 +224,35 @@ class FedCMServer:
 
         return S_np, ordered
 
+    def _init_single_cluster(self, clients: list):
+        self.cluster_models = {0: copy.deepcopy(self.base_model)}
+        for c in clients:
+            self.client_clusters[c] = 0
+
     def assign_unassigned_client(self, client_id: int):
-        """
-        Fallback for clients that did not participate in warmup. Assign to
-        the smallest cluster by current membership.
-        """
+        """Fallback: assign a client that missed warmup to the smallest cluster."""
         if not self.cluster_models:
             return
         loads = {c: 0 for c in self.cluster_models}
         for cid, c in self.client_clusters.items():
             if c in loads:
                 loads[c] += 1
-        best = min(loads, key=loads.get)
-        self.client_clusters[client_id] = best
+        self.client_clusters[client_id] = min(loads, key=loads.get)
 
     # ==================================================================
-    # MAIN FL ROUND — aggregation + migration (Eqs. 6-9)
+    # PHASE 4 + 5 — PER-ROUND: FEDAVG WITHIN CLUSTERS + MIGRATION
     # ==================================================================
-    def aggregate_and_migrate(self, client_updates: list, migrate_after: int = 0):
-        """
-        client_updates : list[(cid, sd, n, delta_w)] where delta_w is RAW
-                         (un-normalized) Δw_fc3 per Eq. (6) input.
-        """
-        # 1. Persist personalized fc3 per client.
-        for cid, sd, n, _ in client_updates:
-            if n > 0:
-                self.client_personal_w[cid] = {
-                    k: v.cpu().clone() for k, v in sd.items() if k in self.personal_keys
-                }
 
-        # 2. Per-cluster FedAvg of non-personalized layers ONLY.
-        #    P1.1 BUG FIX: paper says fc3 is never aggregated — skip personal_keys.
-        #    Previously, all keys were averaged, meaning fc3 was blended across
-        #    cluster members. Now the cluster model's body is updated, fc3 is
-        #    preserved as-is (it is overwritten per-client by get_client_weights).
+    def aggregate_and_migrate(self, client_updates: list) -> int:
+        """
+        One complete server-side round:
+
+        client_updates : list[(cid, state_dict, n_samples, delta_w)]
+            delta_w = w_after_fc3 - w_before_fc3  (raw, un-normalised Δw)
+
+        Returns: number of client migrations this round.
+        """
+        # ---- Phase 4: Per-cluster FedAvg (full model, paper §4.3 / Eq. 10) ----
         cluster_groups: dict[int, list] = defaultdict(list)
         for cid, sd, n, _ in client_updates:
             c = self.client_clusters[cid]
@@ -311,20 +266,12 @@ class FedCMServer:
             for sd, n in ups:
                 w = n / total
                 for k in new:
-                    if k not in self.personal_keys:   # ← P1.1: skip fc3
-                        new[k] += sd[k].float().to(self.device) * w
+                    new[k] += sd[k].float().to(self.device) * w
             for k in new:
-                if k in self.personal_keys:
-                    new[k] = orig[k].clone()          # ← keep cluster fc3 intact
-                else:
-                    new[k] = new[k].to(orig[k].dtype)
+                new[k] = new[k].to(orig[k].dtype)
             self.cluster_models[c].load_state_dict(new)
-            log.debug(
-                f"Cluster {c}: FedAvg over {len(ups)} clients "
-                f"(body only, fc3 excluded per paper §4.1)"
-            )
 
-        # 3. Eq. (6): θ_i^t = Δw_i^t / ‖Δw_i^t‖₂
+        # ---- Phase 5a: Eq. (6) — compute per-client update angle θ_k^t ----
         client_theta: dict[int, torch.Tensor] = {}
         client_norm: dict[int, float] = {}
         for cid, _, n, delta_w in client_updates:
@@ -334,8 +281,8 @@ class FedCMServer:
                     client_theta[cid] = (delta_w / nm).to(self.device)
                     client_norm[cid] = nm
 
-        # 4. Eq. (7): θ̄_c = normalize(Σ_j∈c ‖Δw_j‖·θ_j).
-        #    P4.3: optional EMA smoothing (cluster_ema=0.0 → no EMA = paper default).
+        # ---- Phase 5b: Eq. (7) — cluster dominant direction θ̄_c^t ----
+        # θ̄_c^t = normalize( Σ_{j∈A_c} ||Δw_j|| · θ_j )
         cluster_bar: dict[int, torch.Tensor] = {}
         for c in self.cluster_models:
             accum = None
@@ -346,30 +293,22 @@ class FedCMServer:
             if accum is not None:
                 nm = accum.norm(p=2)
                 if nm > 1e-9:
-                    raw_dir = accum / nm
-                    # P4.3: apply EMA if configured (default 0.0 = disabled)
-                    if self.cluster_ema > 0.0 and c in self.cluster_angles:
-                        old = self.cluster_angles[c]
-                        blended = (1.0 - self.cluster_ema) * raw_dir + self.cluster_ema * old
-                        bnm = blended.norm(p=2)
-                        raw_dir = blended / bnm if bnm > 1e-9 else raw_dir
-                    cluster_bar[c] = raw_dir
-        self.cluster_angles = cluster_bar
+                    cluster_bar[c] = accum / nm
+        self.cluster_directions = cluster_bar
 
-        # 5. Eqs. (8)-(9): outlier detection + reassignment.
+        # ---- Phase 5c: Eqs. (8)-(9) — outlier detection + greedy migration ----
         migrations = 0
-        if self.round >= migrate_after and len(cluster_bar) > 1:
+        if len(cluster_bar) > 1:
             for cid, theta in client_theta.items():
                 c = self.client_clusters[cid]
                 if c not in cluster_bar:
                     continue
 
-                tau_eff = self.migration_tau
-
                 sim_own = float(torch.dot(theta, cluster_bar[c]).item())
-                if sim_own < tau_eff:
-                    # Outlier: search for a BETTER cluster among the others.
-                    best_c, best_sim = c, sim_own
+
+                if sim_own < self.migration_tau:
+                    # Eq. (9): migrate to argmax_{c' ≠ c} dot(θ_k, θ̄_{c'})
+                    best_c, best_sim = c, -float("inf")
                     for k, bar_k in cluster_bar.items():
                         if k == c:
                             continue
@@ -377,6 +316,10 @@ class FedCMServer:
                         if s > best_sim:
                             best_sim, best_c = s, k
                     if best_c != c:
+                        log.debug(
+                            f"  Migrate client {cid}: cluster {c}→{best_c} "
+                            f"(sim_own={sim_own:.3f}, sim_new={best_sim:.3f})"
+                        )
                         self.client_clusters[cid] = best_c
                         migrations += 1
 
@@ -384,20 +327,17 @@ class FedCMServer:
         return migrations
 
     # ==================================================================
-    # EVALUATION — paper protocol (Table 1 caption)
+    # EVALUATION
     # ==================================================================
+
     def evaluate(self, client_test_loaders: dict) -> dict:
         """
-        Per Table 1 caption: "the average of final local test accuracy over
-        all clients." Each client uses its assigned cluster model + its
-        persisted fc3 to evaluate on its own local test set.
-
-        Returns mean accuracy and mean loss across clients (unweighted).
-        Also returns per-cluster accuracy breakdown for diagnostics.
+        Evaluate each client using its assigned cluster model on the local test set.
+        Returns mean accuracy and mean loss across all evaluated clients.
         """
-        per_client_acc = []
-        per_client_loss = []
-        per_cluster_acc = defaultdict(list)
+        per_client_acc: list[float] = []
+        per_client_loss: list[float] = []
+        per_cluster_acc: dict[int, list[float]] = defaultdict(list)
 
         for cid, test_loader in client_test_loaders.items():
             c = self.client_clusters.get(cid, -1)
@@ -406,20 +346,12 @@ class FedCMServer:
             if len(test_loader) == 0:
                 continue
 
-            # Build full personalized model.
             model = copy.deepcopy(self.cluster_models[c]).to(self.device)
-            if self.client_personal_w.get(cid) is not None:
-                state = model.state_dict()
-                for k, v in self.client_personal_w[cid].items():
-                    state[k] = v.to(self.device)
-                model.load_state_dict(state)
             model.eval()
-
             correct, total, loss_sum = 0, 0, 0.0
             with torch.no_grad():
                 for images, labels in test_loader:
-                    images = images.to(self.device)
-                    labels = labels.to(self.device)
+                    images, labels = images.to(self.device), labels.to(self.device)
                     logits = model(images)
                     loss_sum += self.criterion(logits, labels).item() * labels.size(0)
                     correct += (logits.argmax(1) == labels).sum().item()
@@ -432,7 +364,7 @@ class FedCMServer:
                 per_cluster_acc[c].append(acc)
 
         if not per_client_acc:
-            return {"accuracy": 0.0, "loss": float("inf"), "n_clients": 0}
+            return {"accuracy": 0.0, "loss": float("inf"), "n_clients": 0, "per_cluster_acc": {}}
 
         return {
             "accuracy": float(np.mean(per_client_acc)),
@@ -442,32 +374,38 @@ class FedCMServer:
         }
 
     # ==================================================================
-    # DIAGNOSTICS
+    # CLUSTERING QUALITY (ARI / NMI vs oracle)
     # ==================================================================
+
     def clustering_quality(self, oracle_clusters: dict) -> dict:
-        """
-        Compute Adjusted Rand Index between discovered clusters and ground
-        truth. Requires sklearn (optional — silently returns None if absent).
-        """
+        """Compare discovered clusters vs ground-truth using ARI and NMI."""
         try:
-            from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score
+            from sklearn.metrics import (
+                adjusted_rand_score,
+                normalized_mutual_info_score,
+            )
         except ImportError:
-            log.warning("sklearn unavailable — skipping ARI/NMI.")
             return {"ari": None, "nmi": None}
 
-        cids = [c for c, k in self.client_clusters.items() if k != -1 and c in oracle_clusters]
+        cids = [
+            c
+            for c, k in self.client_clusters.items()
+            if k != -1 and c in oracle_clusters
+        ]
         if len(cids) < 2:
             return {"ari": None, "nmi": None}
+
         pred = [self.client_clusters[c] for c in cids]
         true = [oracle_clusters[c] for c in cids]
         return {
-            "ari": float(adjusted_rand_score(true, pred)),
-            "nmi": float(normalized_mutual_info_score(true, pred)),
+            "ari": round(float(adjusted_rand_score(true, pred)), 4),
+            "nmi": round(float(normalized_mutual_info_score(true, pred)), 4),
         }
 
     # ==================================================================
     # CHECKPOINTING
     # ==================================================================
+
     def save_checkpoint(self, path: str):
         torch.save(
             {
@@ -475,8 +413,7 @@ class FedCMServer:
                 "base_model": self.base_model.state_dict(),
                 "cluster_models": {c: m.state_dict() for c, m in self.cluster_models.items()},
                 "client_clusters": self.client_clusters,
-                "client_personal_w": self.client_personal_w,
-                "cluster_angles": {c: a.cpu() for c, a in self.cluster_angles.items()},
+                "cluster_directions": {c: d.cpu() for c, d in self.cluster_directions.items()},
             },
             path,
         )
@@ -486,9 +423,8 @@ class FedCMServer:
         self.base_model.load_state_dict(ckpt["base_model"])
         self.round = ckpt["round"]
         self.client_clusters = ckpt["client_clusters"]
-        self.client_personal_w = ckpt["client_personal_w"]
-        self.cluster_angles = {
-            c: a.to(self.device) for c, a in ckpt.get("cluster_angles", {}).items()
+        self.cluster_directions = {
+            c: d.to(self.device) for c, d in ckpt.get("cluster_directions", {}).items()
         }
         self.cluster_models = {}
         for c, sd in ckpt["cluster_models"].items():
