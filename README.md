@@ -88,33 +88,33 @@ The two stages map cleanly onto the training lifecycle:
 ## 3. High-Level Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         SERVER                                       │
-│                                                                     │
-│  ┌─────────────┐    ┌──────────────────┐    ┌───────────────────┐  │
-│  │  Global     │    │  Cluster         │    │  Migration        │  │
-│  │  Model θ    │    │  Partition C     │    │  Monitor          │  │
-│  │  (shared    │    │  {c1, c2,...,cK} │    │  (update angles)  │  │
-│  │  init)      │    │                  │    │                   │  │
-│  └──────┬──────┘    └────────┬─────────┘    └────────┬──────────┘  │
-│         │                   │                        │              │
-└─────────┼───────────────────┼────────────────────────┼─────────────┘
-          │                   │                        │
-          ▼                   ▼                        ▼
-┌─────────────────────────────────────────────────────────────────────┐
-│                   COMMUNICATION PROTOCOL                            │
-│  Server→Client: cluster model parameters                            │
-│  Client→Server: gradient updates (personalized layers only for PGPS)│
-└───────────────────────────────┬─────────────────────────────────────┘
-                                │
-          ┌─────────────────────┼─────────────────────┐
-          ▼                     ▼                     ▼
-┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐
-│   Client 1       │  │   Client 2       │  │   Client N       │
-│   D_1 ~ P_1      │  │   D_2 ~ P_2      │  │   D_N ~ P_N      │
-│   Local SGD      │  │   Local SGD      │  │   Local SGD      │
-│   Track ΔW_{1,l} │  │   Track ΔW_{2,l} │  │   Track ΔW_{N,l} │
-└──────────────────┘  └──────────────────┘  └──────────────────┘
++---------------------------------------------------------------------+
+|                            SERVER                                   |
+|                                                                     |
+|  +---------------+    +------------------+    +-------------------+ |
+|  |  Global       |    |  Cluster         |    |  Migration        | |
+|  |  Model theta  |    |  Partition C     |    |  Monitor          | |
+|  |  (shared      |    |  {c1, c2,...,cK} |    |  (update angles)  | |
+|  |  init)        |    |                  |    |                   | |
+|  +-------+-------+    +--------+---------+    +--------+----------+ |
+|          |                     |                        |            |
++----------+---------------------+------------------------+-----------+
+           |                     |                        |
+           v                     v                        v
++---------------------------------------------------------------------+
+|                     COMMUNICATION PROTOCOL                          |
+|  Server -> Client: cluster model parameters                         |
+|  Client -> Server: gradient updates (personalized layers for PGPS)  |
++-------------------------------+-------------------------------------+
+                                |
+           +--------------------|--------------------+
+           v                    v                    v
++------------------+  +------------------+  +------------------+
+|   Client 1       |  |   Client 2       |  |   Client N       |
+|   D_1 ~ P_1      |  |   D_2 ~ P_2      |  |   D_N ~ P_N      |
+|   Local SGD      |  |   Local SGD      |  |   Local SGD      |
+|   Track DW_{1,l} |  |   Track DW_{2,l} |  |   Track DW_{N,l} |
++------------------+  +------------------+  +------------------+
 ```
 
 ---
@@ -805,45 +805,45 @@ This is very cheap relative to the FedAvg aggregation itself.
 ## 16. Component Dependency Map
 
 ```
-┌────────────────────────────────────────────────────────────────────┐
-│                          FedCM COMPONENTS                          │
-├────────────────────────────────────────────────────────────────────┤
-│                                                                    │
-│  [Phase 0: Init]                                                   │
-│   θ⁰ ──────────────────────────────────────────────────────────►  │
-│                                                                    │
-│  [Phase 1: Warm-Up]                                                │
-│   θ⁰ → local train (T rounds) → record {Δw_{k,l}^{(t)}}          │
-│   → upload P_k to server                                          │
-│         │                                                          │
-│         ▼                                                          │
-│  [Phase 2: PGPS]                                                   │
-│   {P_k} → cosine similarity (Eq. 4) → S ∈ ℝ^{N×N}               │
-│         │                                                          │
-│         ▼                                                          │
-│  [Phase 3: Graph Clustering]                                       │
-│   S → build G=(V,E) → Algorithm 1 (modularity maximization)       │
-│   → C* = {c_1,...,c_K}   [ONE-SHOT, runs once]                    │
-│         │                                                          │
-│         ▼                                                          │
-│  [Phase 4: FL Training Loop]  ◄─────────────────────┐            │
-│   For each round t = 1..R:                           │            │
-│     Select S_t                                       │            │
-│     Distribute cluster models {θ_c}                  │            │
-│     Clients: local SGD → upload Δθ_k^t, Δw_k^t      │            │
-│     Server: FedAvg within each cluster               │            │
-│         │                                            │            │
-│         ▼                                            │            │
-│  [Phase 5: Migration]  ──── if migrated ────────────►│            │
-│   Compute θ_k^t (Eq. 6)                              │            │
-│   Compute θ̄_c^t (Eq. 7)                              │            │
-│   Compute similarity (Eq. 8)                         │            │
-│   If < τ: migrate to argmax cluster (Eq. 9)          │            │
-│   Update C*                                          │            │
-│         │                                                          │
-│         └──────────────── next round ────────────────►            │
-│                                                                    │
-└────────────────────────────────────────────────────────────────────┘
++--------------------------------------------------------------------+
+|                        FedCM COMPONENTS                            |
++--------------------------------------------------------------------+
+|                                                                    |
+|  [Phase 0: Init]                                                   |
+|   theta^0 -------------------------------------------------------->|
+|                                                                    |
+|  [Phase 1: Warm-Up]                                                |
+|   theta^0 -> local train (T rounds) -> record {Dw_{k,l}^{(t)}}   |
+|   -> upload P_k to server                                          |
+|         |                                                          |
+|         v                                                          |
+|  [Phase 2: PGPS]                                                   |
+|   {P_k} -> cosine similarity (Eq. 4) -> S in R^{NxN}             |
+|         |                                                          |
+|         v                                                          |
+|  [Phase 3: Graph Clustering]                                       |
+|   S -> build G=(V,E) -> Algorithm 1 (modularity maximization)     |
+|   -> C* = {c_1,...,c_K}   [ONE-SHOT, runs once]                   |
+|         |                                                          |
+|         v                                                          |
+|  [Phase 4: FL Training Loop]  <--------------------+              |
+|   For each round t = 1..R:                         |              |
+|     Select S_t                                     |              |
+|     Distribute cluster models {theta_c}            |              |
+|     Clients: local SGD -> upload Dtheta_k^t, Dw_k^t              |
+|     Server: FedAvg within each cluster             |              |
+|         |                                          |              |
+|         v                                          |              |
+|  [Phase 5: Migration]  ---- if migrated ---------->|              |
+|   Compute theta_k^t (Eq. 6)                        |              |
+|   Compute theta_bar_c^t (Eq. 7)                    |              |
+|   Compute similarity (Eq. 8)                       |              |
+|   If < tau: migrate to argmax cluster (Eq. 9)      |              |
+|   Update C*                                        |              |
+|         |                                                          |
+|         +----------------------- next round ---------------------->|
+|                                                                    |
++--------------------------------------------------------------------+
 ```
 
 ### 16.1 Summary of What Each Component Needs
