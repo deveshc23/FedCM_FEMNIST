@@ -49,6 +49,7 @@ class FedCMServer:
 
         self.criterion = nn.CrossEntropyLoss()
         self.round = 0
+        self.migration_frozen = False
 
         # -1 means unassigned (before clustering).
         self.client_clusters: dict[int, int] = {i: -1 for i in range(num_clients)}
@@ -107,6 +108,13 @@ class FedCMServer:
         """
         Accumulate the [T_epochs, D_fc3] gradient-path tensor from one warmup round.
         Multiple warmup rounds are concatenated row-wise at cluster-discovery time.
+
+        NOTE (Bug 3 — multi-round path discontinuity): When warmup_rounds > 1 each
+        round re-initialises w_prev from fresh incoming weights, so the concatenated
+        tensor is *not* a mathematically continuous gradient path across rounds.
+        For the paper's default (warmup_rounds=1) this has no effect.  For larger
+        values the PGPS similarity scores will be approximate; document this
+        limitation in any ablation study.
         """
         if path_matrix is not None:
             self.client_grad_paths[client_id].append(path_matrix.cpu().clone())
@@ -202,7 +210,11 @@ class FedCMServer:
         )
 
         # --- Build graph (paper §4.2): edge weight = s_ij for all i≠j ---
-        # Negative weights discourage co-clustering of dissimilar clients.
+        # The paper builds a *complete* weighted graph where w_ij = s_ij,
+        # including negative values.  Negative edges discourage Louvain from
+        # co-clustering dissimilar clients.  This is paper-faithful.
+        # Note: networkx ≥3.x louvain_communities handles negative weights
+        # correctly; pin networkx>=3.0 in requirements if this is a concern.
         G = nx.Graph()
         G.add_nodes_from(range(len(ordered)))
         for i in range(len(ordered)):
@@ -230,14 +242,28 @@ class FedCMServer:
             self.client_clusters[c] = 0
 
     def assign_unassigned_client(self, client_id: int):
-        """Fallback: assign a client that missed warmup to the smallest cluster."""
+        """Fallback: assign a client that missed warmup to the smallest cluster.
+
+        WARNING (Bug 2): This uses pure load-balancing (fewest clients), *not*
+        gradient-path similarity, so the assigned cluster may be wrong.  Once
+        assigned the client receives a real cluster ID and will be included in
+        ARI/NMI calculations, potentially skewing clustering-quality metrics.
+        Consider tracking these assignments separately if clustering quality
+        matters for the missed-warmup cohort.
+        """
         if not self.cluster_models:
             return
         loads = {c: 0 for c in self.cluster_models}
         for cid, c in self.client_clusters.items():
             if c in loads:
                 loads[c] += 1
-        self.client_clusters[client_id] = min(loads, key=loads.get)
+        assigned = min(loads, key=loads.get)
+        log.warning(
+            f"[assign_unassigned] Client {client_id} missed warmup; assigned to "
+            f"cluster {assigned} by load-balancing (not similarity). "
+            "ARI/NMI for this client may be inaccurate."
+        )
+        self.client_clusters[client_id] = assigned
 
     # ==================================================================
     # PHASE 4 + 5 — PER-ROUND: FEDAVG WITHIN CLUSTERS + MIGRATION
@@ -251,6 +277,14 @@ class FedCMServer:
             delta_w = w_after_fc3 - w_before_fc3  (raw, un-normalised Δw)
 
         Returns: number of client migrations this round.
+
+        NOTE (Bug 4 — migration ordering, paper-faithful): Phase 4 (per-cluster
+        FedAvg aggregation) runs *before* Phase 5 (migration).  A client that
+        migrates has already contributed its gradient to its *old* cluster's
+        model update; its new cluster's model is updated without that gradient.
+        This is consistent with the paper's Algorithm 1 (migrate-after-aggregate)
+        but means migrating clients have a one-round delay before their gradient
+        aligns with their new cluster model.
         """
         # ---- Phase 4: Per-cluster FedAvg (full model, paper §4.3 / Eq. 10) ----
         cluster_groups: dict[int, list] = defaultdict(list)
@@ -298,7 +332,7 @@ class FedCMServer:
 
         # ---- Phase 5c: Eqs. (8)-(9) — outlier detection + greedy migration ----
         migrations = 0
-        if len(cluster_bar) > 1:
+        if not self.migration_frozen and len(self.cluster_models) > 1:
             for cid, theta in client_theta.items():
                 c = self.client_clusters[cid]
                 if c not in cluster_bar:
@@ -308,7 +342,8 @@ class FedCMServer:
 
                 if sim_own < self.migration_tau:
                     # Eq. (9): migrate to argmax_{c' ≠ c} dot(θ_k, θ̄_{c'})
-                    best_c, best_sim = c, -float("inf")
+                    # FIX: Baseline is sim_own, preventing migration to worse clusters
+                    best_c, best_sim = c, sim_own
                     for k, bar_k in cluster_bar.items():
                         if k == c:
                             continue
@@ -339,9 +374,11 @@ class FedCMServer:
         per_client_loss: list[float] = []
         per_cluster_acc: dict[int, list[float]] = defaultdict(list)
 
+        skipped_unassigned = 0
         for cid, test_loader in client_test_loaders.items():
             c = self.client_clusters.get(cid, -1)
             if c == -1 or c not in self.cluster_models:
+                skipped_unassigned += 1
                 continue
             if len(test_loader) == 0:
                 continue
@@ -362,6 +399,13 @@ class FedCMServer:
                 per_client_acc.append(acc)
                 per_client_loss.append(loss_sum / total)
                 per_cluster_acc[c].append(acc)
+
+        if skipped_unassigned > 0:
+            log.warning(
+                f"[Evaluate] {skipped_unassigned} client(s) with cluster=-1 or missing "
+                "cluster model were excluded from accuracy/loss. "
+                "Reported metrics may be inflated if weak clients are consistently unassigned."
+            )
 
         if not per_client_acc:
             return {"accuracy": 0.0, "loss": float("inf"), "n_clients": 0, "per_cluster_acc": {}}
@@ -407,13 +451,21 @@ class FedCMServer:
     # ==================================================================
 
     def save_checkpoint(self, path: str):
+        # FIX (Warning): include client_grad_paths so that a crash between
+        # warmup and clustering can be resumed without re-running warmup.
         torch.save(
             {
                 "round": self.round,
                 "base_model": self.base_model.state_dict(),
                 "cluster_models": {c: m.state_dict() for c, m in self.cluster_models.items()},
                 "client_clusters": self.client_clusters,
+                "migration_frozen": self.migration_frozen,
                 "cluster_directions": {c: d.cpu() for c, d in self.cluster_directions.items()},
+                "client_grad_paths": {
+                    cid: [t.cpu() for t in tensors]
+                    for cid, tensors in self.client_grad_paths.items()
+                    if tensors
+                },
             },
             path,
         )
@@ -423,6 +475,7 @@ class FedCMServer:
         self.base_model.load_state_dict(ckpt["base_model"])
         self.round = ckpt["round"]
         self.client_clusters = ckpt["client_clusters"]
+        self.migration_frozen = ckpt.get("migration_frozen", False)
         self.cluster_directions = {
             c: d.to(self.device) for c, d in ckpt.get("cluster_directions", {}).items()
         }
@@ -431,3 +484,10 @@ class FedCMServer:
             m = copy.deepcopy(self.base_model)
             m.load_state_dict(sd)
             self.cluster_models[c] = m
+        # Restore warmup paths (saved since checkpoint fix).
+        if "client_grad_paths" in ckpt:
+            for cid, tensors in ckpt["client_grad_paths"].items():
+                self.client_grad_paths[cid] = [t.to(self.device) for t in tensors]
+            log.info(
+                f"[Checkpoint] Restored grad paths for {len(ckpt['client_grad_paths'])} client(s)."
+            )
