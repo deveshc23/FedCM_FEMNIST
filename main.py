@@ -238,9 +238,6 @@ def run_fedcm(
     if oracle_clusters:
         q = server.clustering_quality(oracle_clusters)
         log.info(f"Cluster quality vs oracle: ARI={q['ari']}  NMI={q['nmi']}")
-        if q["ari"] is not None and q["ari"] >= 0.95:
-            server.migration_frozen = True
-            log.info("ARI >= 0.95 initially. Migrations frozen.")
 
     # -----------------------------------------------------------
     # Phase 4+5 — Main FL Training + Migration
@@ -281,12 +278,6 @@ def run_fedcm(
         migrations = server.aggregate_and_migrate(updates)
         num_clusters = len(server.cluster_models)
         agg_t = time.perf_counter() - agg_t0
-
-        if not server.migration_frozen and oracle_clusters:
-            curr_q = server.clustering_quality(oracle_clusters)
-            if curr_q["ari"] is not None and curr_q["ari"] >= 0.95:
-                server.migration_frozen = True
-                log.info(f"Rnd {rnd}: ARI reached {curr_q['ari']} >= 0.95. Migrations frozen for future rounds.")
 
         if rnd % args.eval_every == 0 or rnd == args.rounds:
             eval_t0 = time.perf_counter()

@@ -49,7 +49,6 @@ class FedCMServer:
 
         self.criterion = nn.CrossEntropyLoss()
         self.round = 0
-        self.migration_frozen = False
 
         # -1 means unassigned (before clustering).
         self.client_clusters: dict[int, int] = {i: -1 for i in range(num_clients)}
@@ -332,7 +331,7 @@ class FedCMServer:
 
         # ---- Phase 5c: Eqs. (8)-(9) — outlier detection + greedy migration ----
         migrations = 0
-        if not self.migration_frozen and len(self.cluster_models) > 1:
+        if len(self.cluster_models) > 1:
             for cid, theta in client_theta.items():
                 c = self.client_clusters[cid]
                 if c not in cluster_bar:
@@ -459,7 +458,6 @@ class FedCMServer:
                 "base_model": self.base_model.state_dict(),
                 "cluster_models": {c: m.state_dict() for c, m in self.cluster_models.items()},
                 "client_clusters": self.client_clusters,
-                "migration_frozen": self.migration_frozen,
                 "cluster_directions": {c: d.cpu() for c, d in self.cluster_directions.items()},
                 "client_grad_paths": {
                     cid: [t.cpu() for t in tensors]
@@ -475,7 +473,6 @@ class FedCMServer:
         self.base_model.load_state_dict(ckpt["base_model"])
         self.round = ckpt["round"]
         self.client_clusters = ckpt["client_clusters"]
-        self.migration_frozen = ckpt.get("migration_frozen", False)
         self.cluster_directions = {
             c: d.to(self.device) for c, d in ckpt.get("cluster_directions", {}).items()
         }
