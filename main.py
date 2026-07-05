@@ -328,8 +328,9 @@ def main():
     _set_seed(args.seed)
     torch.set_num_threads(1)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    log.info(f"Device: {device} | num_cores={args.num_cores}")
+    num_gpus = torch.cuda.device_count()
+    server_device = torch.device("cuda:0" if num_gpus > 0 else "cpu")
+    log.info(f"Server Device: {server_device} | Available GPUs: {num_gpus} | num_cores={args.num_cores}")
     log.info(
         f"Config: dataset={args.dataset} | algo={args.algorithm} | "
         f"rounds={args.rounds} | warmup={args.warmup_rounds} | "
@@ -351,24 +352,26 @@ def main():
     actual_clients = len(client_train_loaders)
     log.info(f"Clients: {actual_clients} | Classes: {meta['num_classes']} | Shape: {meta['input_shape']}")
 
-    # --- Instantiate clients ---
-    clients = [
-        FedCMClient(
-            client_id=i,
-            dataloader=client_train_loaders[i],
-            device=device,
-            lr=args.lr,
-            momentum=args.momentum,
-            local_epochs=args.local_epochs,
+    # --- Instantiate clients (Distributed across all available GPUs) ---
+    clients = []
+    for i in range(actual_clients):
+        client_dev = torch.device(f"cuda:{i % num_gpus}") if num_gpus > 0 else torch.device("cpu")
+        clients.append(
+            FedCMClient(
+                client_id=i,
+                dataloader=client_train_loaders[i],
+                device=client_dev,
+                lr=args.lr,
+                momentum=args.momentum,
+                local_epochs=args.local_epochs,
+            )
         )
-        for i in range(actual_clients)
-    ]
 
     # --- Run algorithm ---
     if args.algorithm == "fedavg":
-        results = run_fedavg(args, clients, client_test_loaders, meta, device, args.out_dir)
+        results = run_fedavg(args, clients, client_test_loaders, meta, server_device, args.out_dir)
     else:
-        results = run_fedcm(args, clients, client_test_loaders, meta, device, args.out_dir)
+        results = run_fedcm(args, clients, client_test_loaders, meta, server_device, args.out_dir)
 
     # --- Save results ---
     results_path = os.path.join(args.out_dir, "results.json")
