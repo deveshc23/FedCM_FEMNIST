@@ -341,8 +341,7 @@ class FedCMServer:
 
                 if sim_own < self.migration_tau:
                     # Eq. (9): migrate to argmax_{c' ≠ c} dot(θ_k, θ̄_{c'})
-                    # FIX: Baseline is sim_own, preventing migration to worse clusters
-                    best_c, best_sim = c, sim_own
+                    best_c, best_sim = c, -float("inf")
                     for k, bar_k in cluster_bar.items():
                         if k == c:
                             continue
